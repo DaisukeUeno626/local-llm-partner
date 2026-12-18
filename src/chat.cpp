@@ -1,253 +1,184 @@
-#include <iostream>
-#include <string>
-#include <vector>
-#include <windows.h>
-#include <wininet.h>
-#pragma comment(lib, "wininet.lib")
-
-// ===============================================
-//  ローカルAI 会話クライアント（性格設定・会話履歴・感情タグ対応版）
+// =====================================================================
+//  ローカルAI「キャラクター」チャット ─ コンソール版
 //
-//  前回版からの変更点:
-//   1. /api/generate -> /api/chat に変更（会話履歴を保持できる）
-//   2. system プロンプトに「キャラクター」の性格設定を埋め込み
-//   3. 返答末尾の EMOTION:xxx タグを解析し、表情スプライトのファイル名に変換
-// ===============================================
+//  会話の処理そのものは character_core.h にまとめてあります。
+//  ここは「黒い画面でやり取りする」部分だけです。
+//
+//  ビルド（Developer Command Prompt for VS から）:
+//    BUILD.bat を実行してください
+// =====================================================================
+#include "character_core.h"
 
-struct AI_Model_Context {
-    std::string model_name;
-};
-
-struct ChatTurn {
-    std::string role;    // "system" / "user" / "assistant"
-    std::string content;
-};
-
-// ---- キャラクターの性格設定（system プロンプト） ----
-// ここを書き換えれば別のキャラクターにも流用できます。
-const std::string CHARACTER_SYSTEM_PROMPT = R"(
-あなたは親しみやすいAIキャラクターです。自然な口調で会話してください。
-返答の最後の1行に、感情タグを「EMOTION:タグ名」の形式で1つだけ書いてください。
-選べるタグ: normal, sad, laugh, surprised
-)";
-
-// ---- JSON文字列エスケープ ----
-std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-            case '\"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            case '\t': out += "\\t";  break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    char buf[8];
-                    snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
-                    out += buf;
-                } else {
-                    out += c;
-                }
-        }
-    }
-    return out;
-}
-
-std::string json_unescape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-            char n = s[i + 1];
-            switch (n) {
-                case '\"': out += '\"'; i++; break;
-                case '\\': out += '\\'; i++; break;
-                case 'n':  out += '\n'; i++; break;
-                case 'r':  out += '\r'; i++; break;
-                case 't':  out += '\t'; i++; break;
-                default:   out += s[i];      break;
-            }
-        } else {
-            out += s[i];
-        }
-    }
-    return out;
-}
-
-// ---- messages配列のJSONを組み立てる ----
-std::string build_chat_json(const std::string& model, const std::vector<ChatTurn>& history) {
-    std::string json = "{\"model\": \"" + model + "\", \"stream\": false, \"messages\": [";
-    for (size_t i = 0; i < history.size(); i++) {
-        json += "{\"role\": \"" + history[i].role + "\", \"content\": \""
-              + json_escape(history[i].content) + "\"}";
-        if (i + 1 < history.size()) json += ",";
-    }
-    json += "]}";
-    return json;
-}
-
-// ---- /api/chat の応答から "message":{"content":"..."} を抜き出す簡易パーサ ----
-std::string extract_message_content(const std::string& json) {
-    const std::string key = "\"content\":\"";
-    size_t start = json.find(key);
-    if (start == std::string::npos) return "";
-    start += key.size();
-
-    std::string raw;
-    size_t i = start;
-    while (i < json.size()) {
-        if (json[i] == '\\' && i + 1 < json.size()) {
-            raw += json[i];
-            raw += json[i + 1];
-            i += 2;
-        } else if (json[i] == '\"') {
-            break;
-        } else {
-            raw += json[i];
-            i++;
-        }
-    }
-    return json_unescape(raw);
-}
-
-// ---- 返答末尾の EMOTION:xxx を取り除き、表情タグを返す ----
-// display_text には表情タグを除いたセリフ本文が入る
-std::string extract_emotion_tag(std::string& display_text) {
-    const std::string key = "EMOTION:";
-    size_t pos = display_text.rfind(key);
-    if (pos == std::string::npos) return "normal"; // タグが無ければ既定値
-
-    std::string tag = display_text.substr(pos + key.size());
-    // 前後の空白・改行を除去
-    while (!tag.empty() && (tag.back() == '\n' || tag.back() == '\r' || tag.back() == ' '))
-        tag.pop_back();
-
-    display_text = display_text.substr(0, pos);
-    while (!display_text.empty() &&
-           (display_text.back() == '\n' || display_text.back() == '\r' || display_text.back() == ' '))
-        display_text.pop_back();
-
-    return tag;
-}
-
-// ---- 感情タグ -> スプライト画像ファイル名 ----
-std::string emotion_to_sprite(const std::string& tag) {
-    if (tag == "sad")       return "PANEL_2_SLIGHTLY_SAD.png";
-    if (tag == "laugh")     return "PANEL_3_HAPPY_LAUGH.png";
-    if (tag == "surprised") return "PANEL_4_SURPRISED.png";
-    return "NORMAL_SMILE.png"; // normal やタグ不明時のデフォルト
-}
-
-std::string call_ollama_chat(const std::string& model, const std::vector<ChatTurn>& history) {
-    HINTERNET hSession = InternetOpenA("LocalAI_App", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
-    if (!hSession) return "エラー: セッションの初期化に失敗しました。";
-
-    HINTERNET hConnect = InternetConnectA(hSession, "127.0.0.1", 11434, NULL, NULL,
-                                          INTERNET_SERVICE_HTTP, 0, 0);
-    if (!hConnect) {
-        InternetCloseHandle(hSession);
-        return "エラー: Ollamaへの接続に失敗しました。Ollamaが起動しているか確認してください。";
-    }
-
-    HINTERNET hRequest = HttpOpenRequestA(hConnect, "POST", "/api/chat", NULL, NULL, NULL,
-                                          INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
-    if (!hRequest) {
-        InternetCloseHandle(hConnect);
-        InternetCloseHandle(hSession);
-        return "エラー: リクエストの作成に失敗しました。";
-    }
-
-    std::string json_data = build_chat_json(model, history);
-    std::string headers = "Content-Type: application/json\r\n";
-
-    BOOL bSend = HttpSendRequestA(hRequest, headers.c_str(), (DWORD)headers.length(),
-                                   (LPVOID)json_data.c_str(), (DWORD)json_data.length());
-    if (!bSend) {
-        DWORD err = GetLastError();
-        InternetCloseHandle(hRequest);
-        InternetCloseHandle(hConnect);
-        InternetCloseHandle(hSession);
-        return "エラー: 送信に失敗しました。(GetLastError=" + std::to_string(err) + ")";
-    }
-
-    DWORD statusCode = 0, statusSize = sizeof(statusCode);
-    HttpQueryInfoA(hRequest, HTTP_QUERY_FLAG_NUMBER | HTTP_QUERY_STATUS_CODE,
-                   &statusCode, &statusSize, NULL);
-
-    std::string response_text;
-    char buffer[4096];
-    DWORD bytesRead = 0;
-    while (InternetReadFile(hRequest, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
-        buffer[bytesRead] = '\0';
-        response_text += buffer;
-    }
-
-    InternetCloseHandle(hRequest);
-    InternetCloseHandle(hConnect);
-    InternetCloseHandle(hSession);
-
-    if (statusCode != 200) {
-        return "エラー: OllamaがHTTP " + std::to_string(statusCode) + " を返しました。\n生データ: " + response_text;
-    }
-
-    std::string reply = extract_message_content(response_text);
-    if (reply.empty()) {
-        return "エラー: 応答の解析に失敗しました。生データ: " + response_text;
-    }
-    return reply;
-}
-
+// =====================================================================
+//  main
+// =====================================================================
 int main() {
     SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
+    SetConsoleTitleW(L"キャラクター チャット");
 
-    AI_Model_Context model_ctx;
-    model_ctx.model_name = "gemma2:2b"; // 実際にpull済みのモデル名に合わせる
+    const std::wstring base = find_base_dir();
+    const std::wstring cfg_dir     = base + L"\\config";
+    const std::wstring assets_dir  = base + L"\\assets";
+    const std::wstring runtime_dir = base + L"\\runtime";
+    const std::wstring logs_dir    = base + L"\\logs";
+    CreateDirectoryW(runtime_dir.c_str(), NULL);
+    CreateDirectoryW(logs_dir.c_str(), NULL);
 
+    // --- 設定の読み込み ---
+    auto S = load_settings(cfg_dir + L"\\settings.ini");
+    const std::string model        = cfg(S, "model", "gemma2:2b");
+    const std::string host         = cfg(S, "host", "127.0.0.1");
+    const int         port         = std::stoi(cfg(S, "port", "11434"));
+    const std::string keep_alive   = cfg(S, "keep_alive", "30m");
+    const std::string temperature  = cfg(S, "temperature", "0.8");
+    const std::string num_ctx      = cfg(S, "num_ctx", "4096");
+    const std::string num_predict  = cfg(S, "num_predict", "300");
+    const DWORD       timeout_ms   = (DWORD)std::stoul(cfg(S, "timeout_ms", "180000"));
+    const size_t      max_turns    = (size_t)std::stoul(cfg(S, "max_turns", "12"));
+    const bool        send_system  = (cfg(S, "send_system_prompt", "true") == "true");
+    const bool        send_reminder= (cfg(S, "send_reminder", "true") == "true");
+    const bool        save_log     = (cfg(S, "save_log", "true") == "true");
+
+    Endpoint ep{ host, port };
+
+    // --- 性格設定・リマインダーの読み込み ---
+    std::string system_prompt = read_text_utf8(cfg_dir + L"\\character_system.txt");
+    std::string reminder      = read_text_utf8(cfg_dir + L"\\character_reminder.txt");
+
+    if (send_system && system_prompt.empty()) {
+        say("[警告] config\\character_system.txt が読めませんでした。性格設定なしで動きます。\n");
+    }
+
+    // --- 起動チェック：Ollamaが動いているか ---
+    say("==================================================\n");
+    say("   ローカルAI「キャラクター」チャット\n");
+    say("==================================================\n");
+    say("[確認] Ollamaに接続しています...\n");
+    {
+        HttpResult r = http_post_json(ep, "/api/tags", "", 10000);
+        if (!r.error.empty() || r.status != 200) {
+            say("[失敗] Ollamaに接続できませんでした。\n");
+            say("       1) Ollamaを起動する（コマンド: ollama serve）\n");
+            say("       2) ブラウザで http://127.0.0.1:11434 を開いて動作確認\n");
+            say("       詳細: " + (r.error.empty() ? ("HTTP " + std::to_string(r.status)) : r.error) + "\n");
+            say("\n何かキーを押すと終了します...\n");
+            std::string dummy; read_line(dummy);
+            return 1;
+        }
+        if (r.body.find("\"" + model + "\"") == std::string::npos) {
+            say("[注意] モデル \"" + model + "\" が見つからない可能性があります。\n");
+            say("       未取得なら次を実行してください: ollama pull " + model + "\n");
+        }
+    }
+    say("[OK] 接続できました。モデル: " + model + "\n");
+    say("（終了: バイバイ / 履歴リセット: /reset / ヘルプ: /help）\n\n");
+
+    // --- 素材の存在チェック ---
+    const char* need[] = { "PANEL_1_NORMAL_SMILE.png", "PANEL_2_SLIGHTLY_SAD.png",
+                           "PANEL_3_HAPPY_LAUGH.png",  "PANEL_4_SURPRISED.png" };
+    for (auto n : need) {
+        if (!file_exists(assets_dir + L"\\" + to_wide(n)))
+            say(std::string("[警告] 画像が見つかりません: assets\\") + n + "\n");
+    }
+
+    // --- 会話履歴の初期化 ---
     std::vector<ChatTurn> history;
-    history.push_back({ "system", CHARACTER_SYSTEM_PROMPT });
+    if (send_system && !system_prompt.empty())
+        history.push_back({ "system", system_prompt });
+    const size_t base_count = history.size();
 
-    // 会話履歴が長くなりすぎるとモデルのコンテキスト上限を超えるため、
-    // 直近N往復だけ残す簡易的な上限（system以外で保持する発話数）
-    const size_t MAX_TURNS = 20;
+    const std::wstring log_path = logs_dir + L"\\chat_" + to_wide(now_str("%Y%m%d")) + L".txt";
 
-    std::cout << "==================================================\n";
-    std::cout << "   ローカルAI「キャラクター」チャット\n";
-    std::cout << "==================================================\n";
-    std::cout << "（終了するには「バイバイ」と入力してください）\n\n";
+    std::string input;
+    for (;;) {
+        say("キミ: ");
+        if (!read_line(input)) break;
+        input = trim(input);
+        if (input.empty()) continue;
 
-    std::string input_text;
-    while (true) {
-        std::cout << "キミ: ";
-        if (!std::getline(std::cin, input_text)) break;
-        if (input_text == "バイバイ") {
-            std::cout << "\nチャットを終了します。\n";
+        if (input == "バイバイ" || input == "/exit" || input == "/quit") {
+            say("\nチャットを終了します。\n");
             break;
         }
-        if (input_text.empty()) continue;
+        if (input == "/help") {
+            say("  /reset  … 会話の記憶を消してやり直す\n");
+            say("  /state  … 今の設定と履歴の長さを表示\n");
+            say("  バイバイ … 終了\n\n");
+            continue;
+        }
+        if (input == "/reset") {
+            history.resize(base_count);
+            say("[システム] 会話の記憶をリセットしました。\n\n");
+            continue;
+        }
+        if (input == "/state") {
+            say("[システム] モデル=" + model + " / 履歴=" + std::to_string(history.size()) +
+                "件 / num_ctx=" + num_ctx + " / 上限往復=" + std::to_string(max_turns) + "\n\n");
+            continue;
+        }
 
-        history.push_back({ "user", input_text });
+        history.push_back({ "user", input });
 
-        std::string reply = call_ollama_chat(model_ctx.model_name, history);
+        // リマインダーを一時的に足して送る（履歴には残さない＝履歴が膨らまない）
+        std::vector<ChatTurn> payload = history;
+        if (send_reminder && !reminder.empty()) {
+            ChatTurn last = payload.back();
+            payload.pop_back();
+            payload.push_back({ "system", reminder });
+            payload.push_back(last);
+        }
+
+        say("[...考え中]\r");
+        std::string json = build_chat_json(model, payload, keep_alive, temperature, num_ctx, num_predict);
+        HttpResult res = http_post_json(ep, "/api/chat", json, timeout_ms);
+        say("                    \r");
+
+        if (!res.error.empty()) {
+            say("[エラー] " + res.error + "\n\n");
+            history.pop_back();
+            continue;
+        }
+        if (res.status != 200) {
+            say("[エラー] OllamaがHTTP " + std::to_string(res.status) + " を返しました。\n");
+            say("        応答: " + res.body.substr(0, 500) + "\n\n");
+            history.pop_back();
+            continue;
+        }
+
+        std::string reply = extract_message_content(res.body);
+        if (reply.empty()) {
+            say("[エラー] 返事の解析に失敗しました。応答: " + res.body.substr(0, 500) + "\n\n");
+            history.pop_back();
+            continue;
+        }
 
         std::string display_text = reply;
         std::string emotion = extract_emotion_tag(display_text);
-        std::string sprite = emotion_to_sprite(emotion);
+        std::string sprite  = emotion_to_sprite(emotion);
 
-        std::cout << "キャラクター [" << emotion << " / " << sprite << "]: "
-                  << display_text << std::endl;
-        std::cout << "--------------------------------------------------\n";
+        // 表示する絵を外部ファイルに書き出す（絵を出す窓はこれを読むだけでよい）
+        write_text_utf8(runtime_dir + L"\\current_sprite.txt", sprite);
+        write_text_utf8(runtime_dir + L"\\current_emotion.txt", emotion);
+        write_text_utf8(runtime_dir + L"\\current_line.txt", display_text);
 
-        // アシスタントの発言も履歴に積む（タグ込みの生の返答を積んでおくと文脈が安定しやすい）
+        say("キャラクター [" + emotion + "]: " + display_text + "\n");
+        say("--------------------------------------------------\n");
+
         history.push_back({ "assistant", reply });
 
-        // 履歴が長くなりすぎたら古いものから間引く（systemは常に先頭に残す）
-        if (history.size() > MAX_TURNS * 2 + 1) {
-            history.erase(history.begin() + 1, history.begin() + 3);
+        if (save_log) {
+            append_text_utf8(log_path,
+                "[" + now_str("%H:%M:%S") + "] キミ: " + input + "\n" +
+                "[" + now_str("%H:%M:%S") + "] キャラクター(" + emotion + "): " + display_text + "\n");
+        }
+
+        // 履歴が長くなりすぎたら、古い1往復ぶんを捨てる（性格設定は常に先頭に残す）
+        while (history.size() > base_count + max_turns * 2) {
+            history.erase(history.begin() + base_count, history.begin() + base_count + 2);
         }
     }
 
     return 0;
 }
+
+// [管理番号: CHARACTER-CPP-20260809-001]
